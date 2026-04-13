@@ -1,0 +1,10 @@
+.env
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+Dataset/
+Context-chat-rag_api_key.txt
+questions.txt
+answer.txt
