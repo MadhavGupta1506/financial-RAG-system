@@ -36,7 +36,7 @@ if not GROQ_API_KEY:
 def get_llm():
     return ChatGroq(
         groq_api_key=GROQ_API_KEY,
-        model_name="moonshotai/kimi-k2-instruct",
+        model_name="llama-3.3-70b-versatile",
         temperature=0.0
     )
 
@@ -46,11 +46,12 @@ llm = get_llm()
 SYSTEM_TEMPLATE = """You are a highly accurate AI assistant designed to answer questions strictly based on provided document context.
 
 ### 🎯 Task
-Generate a clear and precise answer to the user's query using ONLY the retrieved context chunks.
+Generate a clear and precise answer to the user's query using ONLY the retrieved context chunks. Pay close attention to the provided Chat History so that you understand the flow of the conversation and can answer follow-up questions accurately.
 
 ---
 
 ### 📥 Input Provided
+- Chat History Context: {chat_history_str}
 - User Query: {user_query}
 - Retrieved Context: {retrieved_chunks}
 - Document Metadata (if available): {document_names}
@@ -82,8 +83,8 @@ Source:
 ---
 
 ### 🧠 Additional Rules
-- If multiple documents are used, list all relevant document names.
-- If answer comes from a single document, mention only that one.
+- If multiple documents are used, list uniquely relevant document names. DO NOT repeat the same filename multiple times.
+- Do NOT list chunk identifiers (like "Document 1", "Document 2"). Only provide the actual filename (e.g., "financial_dataset_explanation.pdf").
 - Do NOT mix unrelated documents.
 - Prefer the most relevant document if multiple are retrieved.
 - Keep the answer factual and grounded in the context.
@@ -173,8 +174,27 @@ if prompt := st.chat_input("Ask a question about the uploaded financial dataset.
 
     # Bot Processing
     with st.chat_message("assistant"):
-        with st.spinner("Retrieving context from Qdrant..."):
-            chunks = retrieve_context(prompt, top_k=15)
+        search_query = prompt
+        
+        # 1. Contextualize the prompt if there's chat history
+        if st.session_state.chat_history:
+            with st.spinner("Understanding conversational context..."):
+                context_sys_prompt = SystemMessage(
+                    content="""You are a search query rewriter. Given the chat history and the new user question, rewrite the new question into a standalone search query that includes all necessary context from previous messages (e.g. replacing 'it' with the actual entity, state, or topic name). 
+                    If the question is already standalone, return it as is. 
+                    RETURN ONLY THE REWRITTEN QUERY STRING. Do not add quotes, preambles, or answers."""
+                )
+                context_payload = [context_sys_prompt] + st.session_state.chat_history[-6:] + [HumanMessage(content=prompt)]
+                try:
+                    contextualized = llm.invoke(context_payload)
+                    search_query = contextualized.content.strip()
+                except Exception as e:
+                    logging.error(f"Error contextualizing query: {e}")
+                    # Fallback cleanly to prompt if API stumbles
+                    search_query = prompt
+                    
+        with st.spinner(f"Retrieving Qdrant context for: '{search_query}'..."):
+            chunks = retrieve_context(search_query, top_k=15)
             
             # Format chunks
             formatted_context = ""
@@ -189,9 +209,21 @@ if prompt := st.chat_input("Ask a question about the uploaded financial dataset.
                     st.text(formatted_context)
                     
         with st.spinner("Generating answer..."):
+            
+            # Format chat history directly into string for the system prompt
+            history_str = "No prior chat history."
+            if st.session_state.chat_history:
+                # We format up to the last 6 messages (3 interactions)
+                history_lines = []
+                for m in st.session_state.display_messages[-6:]:
+                    speaker = "User" if m["role"] == "user" else "AI"
+                    history_lines.append(f"{speaker}: {m['content']}")
+                history_str = "\n".join(history_lines)
+            
             # Construct strict system message with context
             current_system_message = SystemMessage(
                 content=SYSTEM_TEMPLATE.format(
+                    chat_history_str=history_str,
                     user_query=prompt,
                     retrieved_chunks=formatted_context,
                     document_names="Extracted from chunk metadata"

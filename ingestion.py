@@ -65,8 +65,9 @@ You MUST return the output ONLY as a valid JSON object with EXACTLY these two ke
 }
 DO NOT wrap the JSON in markdown code blocks. Result must be completely parseable by Python's json.loads()."""
 
-        # Truncate text to avoid exceeding token limits for large PDFs
-        truncated_text = text_content[:15000] 
+        # Truncate text drastically to avoid hitting Groq's extremely strict 
+        # free-tier Tokens-Per-Minute (TPM) limits during ingestion
+        truncated_text = text_content[:3000] 
         
         messages = [
             SystemMessage(content=system_prompt),
@@ -88,13 +89,15 @@ DO NOT wrap the JSON in markdown code blocks. Result must be completely parseabl
         
         return {
             "summary": metadata.get("summary", "No summary generated."),
-            "tags": metadata.get("tags", ["general"])
+            "tags": metadata.get("tags", [])
         }
     except Exception as e:
-        logger.error(f"Error extracting metadata with LLM: {e}")
+        logger.error(f"Error extracting metadata with LLM (likely API rate limit or JSON parse failure): {e}")
+        # Return generic structural info if the free tier API hard blocks us
+        fallback_summary = "This document contains relevant structural text. Auto-LLM tagging failed."
         return {
-            "summary": "Error generating summary: " + text_content[:100].replace('\n', ' ') + "...",
-            "tags": ["error", "fallback"]
+            "summary": fallback_summary,
+            "tags": []
         }
 
 def extract_pdf_with_structure(filepath: str):

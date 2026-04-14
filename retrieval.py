@@ -3,7 +3,10 @@ from qdrant_client.models import Filter, FieldCondition, MatchAny
 from db import SessionLocal, Document
 from qdrant import qdrant_client, COLLECTION_NAME
 from langchain_community.embeddings import JinaEmbeddings
+from langchain_groq import ChatGroq
+from langchain_core.messages import SystemMessage, HumanMessage
 import os
+import json
 
 from dotenv import load_dotenv
 
@@ -20,27 +23,85 @@ embeddings_model = JinaEmbeddings(
 
 def extract_search_intent(query: str):
     """
-    Simulates calling a lightweight LLM to analyze the user query
-    and decide which PostgreSQL tags we need to filter by.
+    Uses a lightweight LLM to analyze the user query and decide
+    which key terms/tags we should ideally filter by in PostgreSQL.
     """
-    # Mocking semantic extraction
     print(f"Analyzing query intent for: '{query}'")
-    return ["financial-dataset"] # Assuming we extracted this tag from the query
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        print("GROQ_API_KEY not set. Returning empty tags.")
+        return []
+
+    try:
+        # Use the highly-capable but extremely fast instant model to map query intent seamlessly
+        llm = ChatGroq(
+            groq_api_key=groq_api_key,
+            model_name="llama-3.1-8b-instant",  
+            temperature=0.0,
+            max_retries=0 
+        )
+        
+        system_prompt = """You are an expert search query analyzer.
+Analyze the provided user query and extract 1-3 broad categorical keywords, acronyms, or tags that represent the main topic (e.g. "budget", "finance", "GSDP", "deficit").
+DO NOT wrap the JSON in markdown code blocks. You MUST return ONLY a valid JSON array of string tags. 
+Valid Example: ["budget", "finance"]"""
+
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=f"Query:\n{query}")
+        ]
+        
+        response = llm.invoke(messages)
+        content = response.content.strip()
+        
+        # Clean stripping of common auto-generated markdown wrappings
+        if content.startswith("```json"):
+            content = content[7:]
+        if content.startswith("```"):
+            content = content[3:]
+        if content.endswith("```"):
+            content = content[:-3]
+            
+        tags = json.loads(content.strip())
+        
+        if isinstance(tags, list) and len(tags) > 0:
+            print(f"LLM dynamically extracted these search tags: {tags}")
+            return tags
+            
+        return []
+
+    except Exception as e:
+        print(f"Error during intent extraction: {e}")
+        return []
 
 def get_filtered_document_ids(tags: list):
     """
     Step 1 of Hybrid Retrieval: 
-    Query PostgreSQL to get the IDs of documents matching our extracted tags.
+    Query PostgreSQL to get the IDs of documents matching our extracted tags directly using SQL.
     """
+    from sqlalchemy import or_, cast, String
+    
     db = SessionLocal()
     try:
-        # In a fully populated DB, you would filter by tags:
-        # docs = db.query(Document).filter(Document.tags.contains(tags)).all()
-        
-        # For our current test, we'll just fetch all documents
-        docs = db.query(Document).all()
+        # If we have dynamically extracted tags, we query the DB directly to save memory
+        if tags:
+            # We cast the JSONB tags column to String to allow case-insensitive ILIKE matching
+            # This avoids pulling the entire database of documents into Python memory
+            filter_conditions = [cast(Document.tags, String).ilike(f"%{tag}%") for tag in tags]
+            filtered_docs = db.query(Document).filter(or_(*filter_conditions)).all()
+            
+            # If the SQL query found matches, use them to isolate the search!
+            if filtered_docs:
+                docs = filtered_docs
+                print(f"PostgreSQL Pre-filter successfully narrowed search space to {len(docs)} documents based on tags.")
+            else:
+                print("Tags were extracted, but no exact DB matches found. Falling back to searching all documents.")
+                docs = db.query(Document).all()
+        else:
+            print("No specific tags extracted. Searching across all uploaded documents.")
+            docs = db.query(Document).all()
+            
         doc_ids = [str(doc.id) for doc in docs]
-        print(f"PostgreSQL Pre-filter return {len(doc_ids)} relevant document IDs.")
         return doc_ids
     finally:
         db.close()
